@@ -181,6 +181,46 @@ fn sarif_uri(file: &str, repository_root: Option<&Path>) -> String {
     relative_path.to_string_lossy().replace('\\', "/")
 }
 
+fn sarif_result(
+    finding: &Finding,
+    rule_id: String,
+    rule_index: usize,
+    repository_root: Option<&Path>,
+) -> serde_json::Value {
+    let (level, _, _) = sarif_severity(&finding.severity);
+    // SARIF regions are 1-based; clamp so a 0 line never emits invalid output.
+    let start_line = finding.line.max(1);
+    let end_line = finding.end_line.max(start_line);
+    let start_column = finding.column.max(1);
+    let end_column = finding.end_column.max(start_column);
+    let mut result = serde_json::json!({
+        "ruleId": rule_id,
+        "ruleIndex": rule_index,
+        "level": level,
+        "message": {
+            "text": finding.description.clone().unwrap_or_else(|| finding.finding_type.clone())
+        },
+        "locations": [{
+            "physicalLocation": {
+                "artifactLocation": {
+                    "uri": sarif_uri(&finding.file, repository_root)
+                },
+                "region": {
+                    "startLine": start_line,
+                    "startColumn": start_column,
+                    "endLine": end_line,
+                    "endColumn": end_column,
+                    "snippet": { "text": finding.snippet }
+                }
+            }
+        }]
+    });
+    if let Some(id) = &finding.rule_id {
+        result["properties"] = serde_json::json!({"sighthoundRuleId": id});
+    }
+    result
+}
+
 /// Build a SARIF 2.1.0 log for GitHub Code Scanning and other SARIF consumers
 /// (GitLab, Azure DevOps, the VS Code SARIF viewer).
 ///
@@ -255,36 +295,9 @@ fn build_sarif_log(findings: &[Finding]) -> serde_json::Value {
     let results: Vec<serde_json::Value> = findings
         .iter()
         .map(|finding| {
-            let rule_id = rule_id_for(finding);
-            let rule_index = rule_index[&rule_id];
-            let (level, _, _) = sarif_severity(&finding.severity);
-            // SARIF regions are 1-based; clamp so a 0 line never emits invalid output.
-            let start_line = finding.line.max(1);
-            let end_line = finding.end_line.max(start_line);
-            let start_column = finding.column.max(1);
-            let end_column = finding.end_column.max(start_column);
-            serde_json::json!({
-                "ruleId": rule_id,
-                "ruleIndex": rule_index,
-                "level": level,
-                "message": {
-                    "text": finding.description.clone().unwrap_or_else(|| finding.finding_type.clone())
-                },
-                "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": {
-                            "uri": sarif_uri(&finding.file, repository_root.as_deref())
-                        },
-                        "region": {
-                            "startLine": start_line,
-                            "startColumn": start_column,
-                            "endLine": end_line,
-                            "endColumn": end_column,
-                            "snippet": { "text": finding.snippet }
-                        }
-                    }
-                }]
-            })
+            let id = rule_id_for(finding);
+            let index = rule_index[&id];
+            sarif_result(finding, id, index, repository_root.as_deref())
         })
         .collect();
 
@@ -329,7 +342,7 @@ pub fn print_findings_csv(findings: &[Finding]) -> Result<()> {
     let mut out = BufWriter::new(stdout.lock());
     writeln!(
         out,
-        "file,line,function,finding_type,code,severity,confidence,cwe_id,source_type,source_context,sink_type,sink_function,traces"
+        "file,line,function,finding_type,code,severity,confidence,cwe_id,source_type,source_context,sink_type,sink_function,traces,rule_id"
     )?;
     for finding in findings {
         let source_type =
@@ -364,6 +377,7 @@ pub fn print_findings_csv(findings: &[Finding]) -> Result<()> {
             csv_field(sink_type),
             csv_field(sink_function),
             csv_quoted_field(&traces),
+            csv_field(finding.rule_id.as_deref().unwrap_or("")),
         ];
         writeln!(out, "{}", record.join(","))?;
     }
@@ -380,11 +394,13 @@ fn print_finding_header(finding: &Finding, line_num: usize) {
         String::new()
     };
     let bullet = crate::ui::paint(crate::ui::severity_code(&finding.severity), "\u{25cf}");
+    let rule = finding.rule_id.as_ref().map_or_else(String::new, |id| format!(" [{id}]"));
     println!(
-        "    {} {}{} {}",
+        "    {} {}{}{} {}",
         bullet,
         finding.finding_type,
         cwe_info,
+        rule,
         crate::ui::dim(&format!("line {}", line_num))
     );
 }
@@ -564,6 +580,7 @@ mod sarif_tests {
             end_column: 30,
             function: "os.system".to_string(),
             finding_type: finding_type.to_string(),
+            rule_id: None,
             snippet: "os.system(cmd)".to_string(),
             severity: severity.to_string(),
             confidence: "Medium".to_string(),

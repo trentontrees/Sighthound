@@ -11,6 +11,8 @@ pub struct Finding {
     pub end_column: usize,
     pub function: String,
     pub finding_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
     pub snippet: String,
     pub severity: String,
     pub confidence: String,
@@ -440,6 +442,7 @@ impl Finding {
             end_column: 0,
             function: function.to_string(),
             finding_type: finding_type.to_string(),
+            rule_id: None,
             snippet: String::new(),
             severity: "Medium".to_string(),
             confidence: "Medium".to_string(),

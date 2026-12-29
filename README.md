@@ -128,6 +128,31 @@ sighthound [OPTIONS] <ROOT_DIR> [LANGUAGE] [RULES_PATH]
 
 Run `sighthound --help` for the full option list.
 
+## Suppress false positives
+
+Put `sighthound: ignore[...]` in a comment on the finding's start line, or in a
+standalone comment immediately above it. For taint findings, use the sink line.
+Use the language's comment delimiters, including single-line block comments like
+`/* sighthound: ignore[...] */` and `<!-- sighthound: ignore[...] -->`.
+
+```python
+# One rule
+app.run(debug=True)  # sighthound: ignore[python-debug-001]
+
+# sighthound: ignore[python-debug-001, python-debug-002]
+app.run(debug=True)
+
+app.run(debug=True)  # sighthound: ignore[python-debug-001..python-debug-002]
+
+# sighthound: ignore[*]
+app.run(debug=True)
+```
+
+Ranges require a shared prefix and ascending numeric suffixes. Copy the rule ID
+from the text output, `rule_id` in JSON or CSV, or `properties.sighthoundRuleId`
+on a SARIF result. Malformed directives warn and leave findings visible.
+Suppressed findings are omitted from reports and exit-code checks.
+
 ## GitHub Code Scanning
 
 The `sarif` output format writes SARIF 2.1.0, which GitHub Code Scanning

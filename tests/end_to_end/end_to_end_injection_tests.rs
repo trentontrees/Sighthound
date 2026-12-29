@@ -281,6 +281,7 @@ def run_safe_command():
             end_column: 0,
             function: func_name.to_string(),
             finding_type: finding_type.to_string(),
+            rule_id: None,
             snippet: node_text.to_string(),
             severity: "High".to_string(),
             confidence: "High".to_string(),

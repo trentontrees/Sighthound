@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::scanner::inline_suppressions::InlineSuppressions;
 use crate::scanner::taint_utils::TaintRuleDeduplicator;
 
 pub(crate) struct SinkSite<'a> {
@@ -31,6 +32,7 @@ pub(crate) struct EnhancedSearchContext<'a> {
     pub(crate) language_support: &'a dyn crate::language::LanguageSupport,
     pub(crate) applicable_search_rules: &'a [&'a crate::rules::UnifiedRule],
     pub(crate) rule_deduplicator: &'a TaintRuleDeduplicator,
+    pub(crate) suppressions: &'a InlineSuppressions,
     pub(crate) has_taint_rules: bool,
 }
 
@@ -44,4 +46,5 @@ pub(crate) struct TaintScanContext<'a> {
     pub(crate) language_support: &'a dyn crate::language::LanguageSupport,
     pub(crate) applicable_rules: &'a [&'a crate::rules::UnifiedRule],
     pub(crate) rule_deduplicator: &'a TaintRuleDeduplicator,
+    pub(crate) suppressions: &'a InlineSuppressions,
 }

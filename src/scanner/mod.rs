@@ -3,6 +3,7 @@ pub mod conditions;
 pub mod core;
 mod dataflow;
 mod flow_tracker;
+mod inline_suppressions;
 pub mod modes;
 mod multifile_taint;
 mod output;

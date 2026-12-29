@@ -6,8 +6,11 @@ use crate::scanner::ast_provenance;
 use crate::scanner::flow_tracker::{
     EMBEDDED_JS_SCOPE_SEPARATOR, TaintVariableInfo, VariableFlowTracker,
 };
+use crate::scanner::inline_suppressions::InlineSuppressions;
 use crate::scanner::scan_context::{EnhancedSearchContext, SinkSite, TaintScanContext};
 use crate::scanner::taint_utils::{TaintExpressionUtils, TaintRuleDeduplicator};
+
+type FindingKeys = std::collections::HashSet<(usize, String, String)>;
 
 pub struct ScanningLogic;
 
@@ -170,77 +173,51 @@ impl ScanningLogic {
         let mut findings: Vec<crate::models::Finding> = Vec::new();
         let mut processed_lines = std::collections::HashSet::new();
         let markup = language_support.search_semantics() == SearchSemantics::Markup;
-        // Markup only: key -> index into `findings`, so a collision replaces the right
-        // finding. A `findings.iter_mut().find(..)` over the key would match the first
-        // finding on that line regardless of which rule produced it, and clobber an
-        // unrelated finding when two rules hit one line.
-        let mut markup_index: std::collections::HashMap<(usize, &str), usize> =
-            std::collections::HashMap::new();
+        let suppressions = InlineSuppressions::for_trees(
+            filepath,
+            source,
+            std::slice::from_ref(tree),
+            language_support.name(),
+        );
+        let scan_source = suppressions.search_source(source);
+        let source = scan_source.as_ref();
+        let mut markup_index = std::collections::HashMap::new();
 
-        let call_nodes: Vec<tree_sitter::Node> =
-            crate::parser::traverse_calls_only(tree.root_node(), language_support).collect();
+        for node in crate::parser::traverse_calls_only(tree.root_node(), language_support) {
+            let Some(func_name) = language_support.get_function_name(&node, source) else {
+                continue;
+            };
+            let markup_text = markup.then(|| crate::parser::get_node_text(&node, source));
+            let relevant_rules = rules.iter().copied().filter(|rule| match &markup_text {
+                Some(text) => crate::rules::rule_matches_pattern_unified(rule, text),
+                None => Self::rule_might_match_function(rule, func_name),
+            });
 
-        for node in call_nodes.iter() {
-            if let Some(func_name) = language_support.get_function_name(node, source) {
-                // Computed once per node, not once per rule.
-                let markup_text = markup.then(|| crate::parser::get_node_text(node, source));
-                let relevant_rules: Vec<(usize, &crate::rules::UnifiedRule)> = rules
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, rule)| match &markup_text {
-                        Some(text) => crate::rules::rule_matches_pattern_unified(rule, text),
-                        None => Self::rule_might_match_function(rule, func_name),
-                    })
-                    .map(|(idx, rule)| (idx, *rule))
-                    .collect();
-
-                for (_, rule) in relevant_rules {
-                    if let Some(finding) = Self::check_rule_against_node(
+            for rule in relevant_rules {
+                let Some(finding) = Self::check_rule_against_node(
+                    rule,
+                    &node,
+                    source,
+                    filepath,
+                    func_name,
+                    language_support,
+                )
+                .filter(|finding| !suppressions.matches(finding.line, finding.rule_id.as_deref())) else {
+                    continue;
+                };
+                if markup {
+                    Self::keep_tightest_markup_finding(
                         rule,
-                        node,
-                        source,
-                        filepath,
-                        func_name,
-                        language_support,
-                    ) {
-                        if markup {
-                            // Markup needs rule identity: ancestor and descendant findings carry
-                            // different `function` values ("a" for the start tag, "href" for the
-                            // attribute) and would not collapse under the AST key. `id` is Option
-                            // on UnifiedRule, so fall back name -> finding_type.
-                            let rule_key = rule
-                                .id
-                                .as_deref()
-                                .or(rule.name.as_deref())
-                                .unwrap_or_else(|| rule.get_finding_type());
-                            let line_key = (finding.line, rule_key);
-                            match markup_index.get(&line_key) {
-                                Some(&idx) => {
-                                    // Tightest node span wins: the snippet is
-                                    // get_node_text of the matching node, so a shorter
-                                    // snippet is a smaller byte span. Strict `<` keeps
-                                    // the first-seen (outermost) finding on a tie.
-                                    if finding.snippet.len() < findings[idx].snippet.len() {
-                                        findings[idx] = finding;
-                                    }
-                                }
-                                None => {
-                                    markup_index.insert(line_key, findings.len());
-                                    findings.push(finding);
-                                }
-                            }
-                        } else {
-                            let line_key = (
-                                finding.line,
-                                finding.function.clone(),
-                                finding.finding_type.clone(),
-                            );
-                            if !processed_lines.contains(&line_key) {
-                                processed_lines.insert(line_key);
-                                findings.push(finding);
-                            }
-                        }
-                    }
+                        finding,
+                        &mut markup_index,
+                        &mut findings,
+                    );
+                } else if processed_lines.insert((
+                    finding.line,
+                    finding.function.clone(),
+                    finding.finding_type.clone(),
+                )) {
+                    findings.push(finding);
                 }
             }
         }
@@ -254,11 +231,7 @@ impl ScanningLogic {
             }
         }
 
-        if language_support.name() == "javascript"
-            || language_support.name() == "typescript"
-            || language_support.name() == "tsx"
-            || language_support.name() == "php"
-        {
+        if matches!(language_support.name(), "javascript" | "typescript" | "tsx" | "php") {
             Self::scan_assignments(
                 tree.root_node(),
                 source,
@@ -267,10 +240,31 @@ impl ScanningLogic {
                 language_support,
                 &mut findings,
                 &mut processed_lines,
+                &suppressions,
             );
         }
 
         findings
+    }
+
+    fn keep_tightest_markup_finding<'a>(
+        rule: &'a crate::rules::UnifiedRule,
+        finding: crate::models::Finding,
+        index: &mut std::collections::HashMap<(usize, &'a str), usize>,
+        findings: &mut Vec<crate::models::Finding>,
+    ) {
+        // Markup nodes can name an element or an attribute on the same line for the same rule.
+        let rule_key =
+            rule.id.as_deref().or(rule.name.as_deref()).unwrap_or_else(|| rule.get_finding_type());
+        let line_key = (finding.line, rule_key);
+        if let Some(&idx) = index.get(&line_key) {
+            if finding.snippet.len() < findings[idx].snippet.len() {
+                findings[idx] = finding;
+            }
+        } else {
+            index.insert(line_key, findings.len());
+            findings.push(finding);
+        }
     }
 
     fn scan_assignments(
@@ -280,7 +274,8 @@ impl ScanningLogic {
         rules: &[&crate::rules::UnifiedRule],
         language_support: &dyn crate::language::LanguageSupport,
         findings: &mut Vec<crate::models::Finding>,
-        processed_lines: &mut std::collections::HashSet<(usize, String, String)>,
+        processed_lines: &mut FindingKeys,
+        suppressions: &InlineSuppressions,
     ) {
         let assignment_rules: Vec<&crate::rules::UnifiedRule> =
             rules.iter().filter(|rule| Self::rule_has_assignment_patterns(rule)).copied().collect();
@@ -294,6 +289,7 @@ impl ScanningLogic {
                 language_support,
                 findings,
                 processed_lines,
+                suppressions,
             );
         }
     }
@@ -305,7 +301,8 @@ impl ScanningLogic {
         assignment_rules: &[&crate::rules::UnifiedRule],
         language_support: &dyn crate::language::LanguageSupport,
         findings: &mut Vec<crate::models::Finding>,
-        processed_lines: &mut std::collections::HashSet<(usize, String, String)>,
+        processed_lines: &mut FindingKeys,
+        suppressions: &InlineSuppressions,
     ) {
         // Python represents assignments as `assignment` / `augmented_assignment`
         // nodes; matching them directly avoids the comparison-operator heuristic
@@ -339,6 +336,9 @@ impl ScanningLogic {
                             &assignment_target,
                             language_support,
                         )
+                        .filter(|finding| {
+                            !suppressions.matches(finding.line, finding.rule_id.as_deref())
+                        })
                     {
                         let line_key =
                             (finding.line, finding.function.clone(), finding.finding_type.clone());
@@ -370,6 +370,7 @@ impl ScanningLogic {
                     language_support,
                     findings,
                     processed_lines,
+                    suppressions,
                 );
                 if !cursor.goto_next_sibling() {
                     break;
@@ -701,6 +702,7 @@ impl ScanningLogic {
             end_column: node.end_position().column + 1,
             function: function.to_string(),
             finding_type: finding_type.to_string(),
+            rule_id: None,
             severity: severity.to_string(),
             confidence: "Medium".to_string(),
             snippet: crate::parser::get_node_text(node, source),
@@ -759,6 +761,7 @@ impl ScanningLogic {
             end_column: node.end_position().column + 1,
             function: function.to_string(),
             finding_type: finding_type.to_string(),
+            rule_id: rule.id.clone(),
             severity: severity.to_string(),
             confidence: "Medium".to_string(),
             snippet: crate::parser::get_node_text(node, source),
@@ -1584,6 +1587,9 @@ impl ScanningLogic {
         else {
             return;
         };
+        if ctx.suppressions.matches(site.line, rule.id.as_deref()) {
+            return;
+        }
         if TaintExpressionUtils::expression_has_sanitizer(rule, site.node_text) {
             return;
         }
@@ -1640,6 +1646,9 @@ impl ScanningLogic {
             else {
                 continue;
             };
+            if ctx.suppressions.matches(site.line, rule.id.as_deref()) {
+                continue;
+            }
             if TaintExpressionUtils::expression_has_sanitizer(rule, site.node_text) {
                 log::debug!(
                     "[SANITIZER_CHECK] Skipping finding due to sanitization: '{}'",
@@ -1834,6 +1843,8 @@ impl ScanningLogic {
 
         // Create variable flow tracker for legitimate flows only
         let mut flow_tracker = VariableFlowTracker::new();
+        let suppressions =
+            InlineSuppressions::for_trees(filepath, source, trees, language_support.name());
 
         // Use broader traversal to include assignment statements
         let scans = trees
@@ -1854,6 +1865,7 @@ impl ScanningLogic {
                     language_support,
                     applicable_rules: &applicable_rules,
                     rule_deduplicator: &rule_deduplicator,
+                    suppressions: &suppressions,
                 };
                 (ctx, nodes)
             })
@@ -2264,6 +2276,7 @@ impl ScanningLogic {
             end_column: 0,
             function: sink.function.clone(),
             finding_type: rule.finding_type.clone().unwrap_or_else(|| "Taint Flow".to_string()),
+            rule_id: rule.id.clone(),
             snippet: sink.code.clone(),
             severity: rule.severity.clone().unwrap_or_else(|| "High".to_string()),
             confidence: rule.confidence.clone().unwrap_or_else(|| "Medium".to_string()),
@@ -2418,7 +2431,7 @@ impl ScanningLogic {
         node: &tree_sitter::Node,
         ctx: &EnhancedSearchContext,
         flow_tracker: &VariableFlowTracker,
-        processed_lines: &mut std::collections::HashSet<(usize, String, String)>,
+        processed_lines: &mut FindingKeys,
         findings: &mut Vec<crate::models::Finding>,
     ) {
         let Some(func_name) = ctx.language_support.get_function_name(node, ctx.source) else {
@@ -2446,6 +2459,9 @@ impl ScanningLogic {
                 continue;
             };
 
+            if ctx.suppressions.matches(finding.line, finding.rule_id.as_deref()) {
+                continue;
+            }
             let line_key = (finding.line, finding.function.clone(), finding.finding_type.clone());
             if processed_lines.contains(&line_key) {
                 continue;
@@ -2495,6 +2511,14 @@ impl ScanningLogic {
             return findings;
         }
 
+        let suppressions = InlineSuppressions::for_trees(
+            filepath,
+            source,
+            std::slice::from_ref(tree),
+            language_support.name(),
+        );
+        let scan_source = suppressions.search_source(source);
+        let source = scan_source.as_ref();
         // Create taint rule deduplicator to leverage taint context
         let rule_deduplicator = TaintRuleDeduplicator::new(taint_rules);
 
@@ -2530,6 +2554,7 @@ impl ScanningLogic {
             language_support,
             applicable_search_rules: &applicable_search_rules,
             rule_deduplicator: &rule_deduplicator,
+            suppressions: &suppressions,
             has_taint_rules,
         };
 
@@ -2594,6 +2619,7 @@ impl ScanningLogic {
             end_column: node.end_position().column,
             function: func_name.to_string(),
             finding_type: rule.get_finding_type().to_string(),
+            rule_id: rule.id.clone(),
             snippet: node_text.to_string(),
             severity: rule.get_severity().to_string(),
             confidence: rule.get_confidence().to_string(),

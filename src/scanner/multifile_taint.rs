@@ -5,6 +5,7 @@ use anyhow::Result;
 use crate::common::CommonUtils;
 use crate::scanner::dataflow::DataFlowTracer;
 use crate::scanner::flow_tracker::{AnalysisResult, CrossFileFlowKey, VerifiedTaintFlow};
+use crate::scanner::inline_suppressions::InlineSuppressions;
 use crate::scanner::parser_helper::with_local_parser_for_path;
 use crate::scanner::scanning_logic::ScanningLogic;
 use crate::scanner::taint_utils::TaintRuleDeduplicator;
@@ -21,6 +22,7 @@ struct FileImports {
     functions: std::collections::BTreeMap<String, String>, // local_name -> source_file
     /// Taint sinks in this file
     taint_sinks: Vec<TaintSinkInfo>,
+    suppressions: InlineSuppressions,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +91,11 @@ impl MultiFileTaintAnalyzer {
                 else {
                     return;
                 };
+                if self.file_imports.get(&flow.sink_file).is_some_and(|imports| {
+                    imports.suppressions.matches(flow.sink_line, rule.id.as_deref())
+                }) {
+                    return;
+                }
                 let flow_key = (
                     flow.sink_file.clone(),
                     flow.sink_line,
@@ -246,6 +253,7 @@ impl MultiFileTaintAnalyzer {
             end_column: 0,
             function: flow.sink_function.clone(),
             finding_type: rule.finding_type.clone().unwrap_or_else(|| "Unknown".to_string()),
+            rule_id: rule.id.clone(),
             snippet: format!("Sink: {}", flow.sink_pattern),
             severity: rule.severity.clone().unwrap_or_else(|| "Medium".to_string()),
             confidence: rule.confidence.clone().unwrap_or_else(|| "High".to_string()),
@@ -351,10 +359,18 @@ impl MultiFileTaintAnalyzer {
         source: &[u8],
         tree: &tree_sitter::Tree,
         rule_deduplicator: &TaintRuleDeduplicator,
-        _language_support: &dyn crate::language::LanguageSupport,
+        language_support: &dyn crate::language::LanguageSupport,
     ) {
-        let mut imports =
-            FileImports { functions: std::collections::BTreeMap::new(), taint_sinks: Vec::new() };
+        let mut imports = FileImports {
+            functions: std::collections::BTreeMap::new(),
+            taint_sinks: Vec::new(),
+            suppressions: InlineSuppressions::for_trees(
+                filepath,
+                source,
+                std::slice::from_ref(tree),
+                language_support.name(),
+            ),
+        };
 
         // Collect all relevant nodes with error handling
         let mut all_nodes = Vec::new();

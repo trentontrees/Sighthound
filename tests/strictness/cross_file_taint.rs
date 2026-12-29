@@ -110,6 +110,18 @@ fn direct_import_cross_file_flow_is_detected() {
         3,
         "input() -> os.system() via import",
     );
+
+    stage_file(
+        staging.path(),
+        "tests/test_files/multi_file_taint_tests/category1_valid/test1_1_sink_module.py",
+        "sink_module.py",
+        &[
+            ("test1_1_source_module", "source_module"),
+            ("# SINK - should detect flow", "# sighthound: ignore[*]"),
+        ],
+    );
+    let findings = scan_python_taint(staging.path(), CMD_TAINT_RULES);
+    assert_no_cross_file_findings(&findings, "suppressed sink line");
 }
 
 #[test]
